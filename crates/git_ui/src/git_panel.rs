@@ -433,49 +433,70 @@ impl TreeViewState {
         let mut all_statuses = Vec::new();
         let mut flattened = Vec::new();
 
-        for child in node.children.values() {
-            let (terminal, name) = Self::compact_directory_chain(child);
-            let Some(path) = terminal.path.clone().or_else(|| child.path.clone()) else {
-                continue;
+        // Interleave directories and files by name so the ordering matches the
+        // multibuffer's lexicographic component ordering (RelPath::cmp).
+        let mut dir_iter = node.children.iter().peekable();
+        let mut file_iter = node.files.iter().peekable();
+
+        loop {
+            let take_dir = match (dir_iter.peek(), file_iter.peek()) {
+                (Some((dir_name, _)), Some(file)) => {
+                    let file_name = file
+                        .repo_path
+                        .file_name()
+                        .unwrap_or_default();
+                    dir_name.as_ref() <= file_name
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
             };
-            let (child_flattened, mut child_statuses) =
-                self.flatten_tree(terminal, section, depth + 1, seen_directories);
-            let key = TreeKey { section, path };
-            let expanded = *self.expanded_dirs.get(&key).unwrap_or(&true);
-            self.expanded_dirs.entry(key.clone()).or_insert(true);
-            seen_directories.insert(key.clone());
 
-            self.directory_descendants
-                .insert(key.clone(), child_statuses.clone());
+            if take_dir {
+                let (_, child) = dir_iter.next().expect("peek returned Some");
+                let (terminal, name) = Self::compact_directory_chain(child);
+                let Some(path) = terminal.path.clone().or_else(|| child.path.clone()) else {
+                    continue;
+                };
+                let (child_flattened, mut child_statuses) =
+                    self.flatten_tree(terminal, section, depth + 1, seen_directories);
+                let key = TreeKey { section, path };
+                let expanded = *self.expanded_dirs.get(&key).unwrap_or(&true);
+                self.expanded_dirs.entry(key.clone()).or_insert(true);
+                seen_directories.insert(key.clone());
 
-            flattened.push((
-                GitListEntry::Directory(GitTreeDirEntry {
-                    key,
-                    name,
-                    depth,
-                    expanded,
-                }),
-                true,
-            ));
+                self.directory_descendants
+                    .insert(key.clone(), child_statuses.clone());
 
-            if expanded {
-                flattened.extend(child_flattened);
+                flattened.push((
+                    GitListEntry::Directory(GitTreeDirEntry {
+                        key,
+                        name,
+                        depth,
+                        expanded,
+                    }),
+                    true,
+                ));
+
+                if expanded {
+                    flattened.extend(child_flattened);
+                } else {
+                    flattened
+                        .extend(child_flattened.into_iter().map(|(child, _)| (child, false)));
+                }
+
+                all_statuses.append(&mut child_statuses);
             } else {
-                flattened.extend(child_flattened.into_iter().map(|(child, _)| (child, false)));
+                let file = file_iter.next().expect("peek returned Some");
+                all_statuses.push(file.clone());
+                flattened.push((
+                    GitListEntry::TreeStatus(GitTreeStatusEntry {
+                        entry: file.clone(),
+                        depth,
+                    }),
+                    true,
+                ));
             }
-
-            all_statuses.append(&mut child_statuses);
-        }
-
-        for file in &node.files {
-            all_statuses.push(file.clone());
-            flattened.push((
-                GitListEntry::TreeStatus(GitTreeStatusEntry {
-                    entry: file.clone(),
-                    depth,
-                }),
-                true,
-            ));
         }
 
         (flattened, all_statuses)
